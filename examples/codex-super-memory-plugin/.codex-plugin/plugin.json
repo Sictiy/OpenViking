@@ -1,0 +1,19 @@
+{
+  "name": "openviking-super-memory",
+  "version": "0.1.0",
+  "description": "Shared project memory for Codex and Breezell using an OpenViking service.",
+  "author": { "name": "Sictiy" },
+  "repository": "https://github.com/Sictiy/OpenViking",
+  "license": "AGPL-3.0",
+  "requires_local_executor": true,
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "OpenViking Super Memory",
+    "shortDescription": "Recall project memories and learn from finished Codex turns.",
+    "longDescription": "Connect to a local OpenViking Super Memory server, retrieve relevant memories before a turn and submit completed turns for extraction.",
+    "developerName": "Sictiy",
+    "category": "Productivity"
+  }
+}

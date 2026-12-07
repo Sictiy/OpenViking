@@ -23,6 +23,7 @@ import {
   PanelsTopLeftIcon,
   ScrollTextIcon,
   SearchIcon,
+  LibraryBigIcon,
   SparklesIcon,
   WorkflowIcon,
 } from 'lucide-react'
@@ -59,6 +60,13 @@ export const NAV_ITEMS: readonly NavItem[] = [
     section: 'workspace',
     titleKey: 'navigation.filesystem.title',
     to: '/filesystem',
+  },
+  {
+    icon: LibraryBigIcon,
+    id: 'superMemory',
+    section: 'workspace',
+    titleKey: 'superMemory:title',
+    to: '/super-memory',
   },
   {
     icon: BotIcon,

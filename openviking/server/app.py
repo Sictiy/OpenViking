@@ -3,6 +3,7 @@
 """FastAPI application for OpenViking HTTP Server."""
 
 import asyncio
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -60,9 +61,13 @@ from openviking.server.routers import (
     watches_router,
     webdav_router,
 )
+from openviking.server.routers.super_memory import resume_pending_jobs
+from openviking.server.routers.super_memory import router as super_memory_router
 from openviking.server.runtime import ServerRuntime
 from openviking.server.timing_middleware import RequestTimingMiddleware
 from openviking.service.core import OpenVikingService
+from openviking.service.super_memory import SuperMemory, database_path
+from openviking.service.super_memory_embedder import load_local_embedder
 from openviking_cli.exceptions import OpenVikingError
 from openviking_cli.utils import get_logger
 from openviking_cli.utils.config import (
@@ -71,6 +76,7 @@ from openviking_cli.utils.config import (
     get_openviking_config,
     resolve_config_path,
 )
+from openviking_cli.utils.config.vlm_config import VLMConfig
 from openviking_cli.utils.logger import configure_server_logging
 from openviking_gateway.config import MOUNT_PATH as GATEWAY_MOUNT_PATH
 
@@ -231,6 +237,7 @@ def create_app(
     validate_server_config(config)
     config = config.model_copy(deep=True)
     api_enabled = "api" in config.roles
+    super_memory_enabled = api_enabled and config.super_memory_enabled
     bot_gateway_token = load_bot_gateway_token() if config.with_bot else ""
     owns_service = service is None
 
@@ -244,12 +251,45 @@ def create_app(
         assert service is not None
         if service._initialized:
             raise RuntimeError("An injected service must not have background execution running")
+        if super_memory_enabled and (config.encryption_enabled or service.workspace_encrypted):
+            raise RuntimeError("Super Memory SQLite storage requires an unencrypted OpenViking workspace")
         runtime = ServerRuntime(app, service, config, owns_service=owns_service)
         app.state.server_runtime = runtime
         try:
             await runtime.start(bot_gateway_token)
+            if super_memory_enabled:
+                app.state.super_memory = await asyncio.to_thread(
+                    SuperMemory, database_path(service.workspace_path)
+                )
+                app.state.super_memory_vlm_config_path = (
+                    database_path(service.workspace_path).parent / "vlm-config.json"
+                )
+                app.state.super_memory_vlm_config = get_openviking_config().vlm
+                if app.state.super_memory_vlm_config_path.is_file():
+                    try:
+                        saved_vlm = json.loads(
+                            app.state.super_memory_vlm_config_path.read_text(encoding="utf-8")
+                        )
+                        app.state.super_memory_vlm_config = VLMConfig.model_validate(saved_vlm)
+                    except Exception as exc:
+                        raise RuntimeError(
+                            "Saved Super Memory VLM configuration is invalid"
+                        ) from exc
+                app.state.super_memory_embedder = (
+                    await asyncio.to_thread(
+                        load_local_embedder, config.super_memory_local_embedding_model
+                    )
+                    if config.super_memory_local_embedding_model
+                    else None
+                )
+                await resume_pending_jobs(app)
             yield
         finally:
+            workers = tuple(getattr(app.state, "super_memory_extractions", {}).values())
+            for worker in workers:
+                worker.cancel()
+            if workers:
+                await asyncio.gather(*workers, return_exceptions=True)
             await runtime.close()
 
     app = FastAPI(
@@ -452,6 +492,8 @@ def create_app(
     app.include_router(privacy_configs_router)
     app.include_router(skills_router)
     app.include_router(sessions_router)
+    if super_memory_enabled:
+        app.include_router(super_memory_router)
     app.include_router(snapshot_router)
     app.include_router(stats_router)
     app.include_router(pack_router)

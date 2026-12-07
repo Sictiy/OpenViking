@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "openviking-super-memory": {
+      "command": "node",
+      "args": ["scripts/memory-mcp.cjs"],
+      "cwd": ".",
+      "env_vars": ["OV_SUPER_MEMORY_CONFIG", "OV_SUPER_MEMORY_URL", "OV_SUPER_MEMORY_API_KEY"]
+    }
+  }
+}

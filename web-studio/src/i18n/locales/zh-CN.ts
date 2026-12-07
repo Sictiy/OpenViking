@@ -7,6 +7,7 @@ import memoryTemplates from './zh-CN/memory-templates'
 import onboarding from './zh-CN/onboarding'
 import resources from './zh-CN/resources'
 import studio from './zh-CN/studio'
+import superMemory from './zh-CN/super-memory'
 import memoryPolicy from './zh-CN/user-memory-policy'
 import vikingbot from './zh-CN/vikingbot'
 import workspace from './zh-CN/workspace'
@@ -14,6 +15,7 @@ import workspace from './zh-CN/workspace'
 const zhCN = {
   arranger,
   studio,
+  superMemory,
   onboarding,
   gateway,
   dataManagement,

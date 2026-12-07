@@ -1,0 +1,8 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "openviking-super-memory",
+  "displayName": "OpenViking Super Memory",
+  "version": "0.1.0",
+  "description": "Recall and save project memories in the same OpenViking library used by Codex and Breezell.",
+  "license": "AGPL-3.0"
+}

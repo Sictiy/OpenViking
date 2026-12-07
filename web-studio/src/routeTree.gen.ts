@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as UsersRouteImport } from './routes/users'
+import { Route as SuperMemoryRouteImport } from './routes/super-memory'
 import { Route as PlaygroundRouteImport } from './routes/playground'
 import { Route as OnboardingRouteImport } from './routes/onboarding'
 import { Route as MemoriesRouteImport } from './routes/memories'
@@ -75,6 +76,11 @@ import { Route as AdminGatewayProfilesProfileIdRouteImport } from './routes/admi
 const UsersRoute = UsersRouteImport.update({
   id: '/users',
   path: '/users',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SuperMemoryRoute = SuperMemoryRouteImport.update({
+  id: '/super-memory',
+  path: '/super-memory',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PlaygroundRoute = PlaygroundRouteImport.update({
@@ -415,6 +421,7 @@ export interface FileRoutesByFullPath {
   '/memories': typeof MemoriesRoute
   '/onboarding': typeof OnboardingRoute
   '/playground': typeof PlaygroundRoute
+  '/super-memory': typeof SuperMemoryRoute
   '/users': typeof UsersRouteWithChildren
   '/admin/gateway': typeof AdminGatewayRouteRouteWithChildren
   '/admin/users': typeof AdminUsersRouteRouteWithChildren
@@ -475,6 +482,7 @@ export interface FileRoutesByTo {
   '/memories': typeof MemoriesRoute
   '/onboarding': typeof OnboardingRoute
   '/playground': typeof PlaygroundRoute
+  '/super-memory': typeof SuperMemoryRoute
   '/users': typeof UsersRouteWithChildren
   '/admin/settings': typeof AdminSettingsRoute
   '/agent-experience/$experienceUri': typeof AgentExperienceExperienceUriRoute
@@ -537,6 +545,7 @@ export interface FileRoutesById {
   '/memories': typeof MemoriesRoute
   '/onboarding': typeof OnboardingRoute
   '/playground': typeof PlaygroundRoute
+  '/super-memory': typeof SuperMemoryRoute
   '/users': typeof UsersRouteWithChildren
   '/admin/gateway': typeof AdminGatewayRouteRouteWithChildren
   '/admin/users': typeof AdminUsersRouteRouteWithChildren
@@ -603,6 +612,7 @@ export interface FileRouteTypes {
     | '/memories'
     | '/onboarding'
     | '/playground'
+    | '/super-memory'
     | '/users'
     | '/admin/gateway'
     | '/admin/users'
@@ -663,6 +673,7 @@ export interface FileRouteTypes {
     | '/memories'
     | '/onboarding'
     | '/playground'
+    | '/super-memory'
     | '/users'
     | '/admin/settings'
     | '/agent-experience/$experienceUri'
@@ -724,6 +735,7 @@ export interface FileRouteTypes {
     | '/memories'
     | '/onboarding'
     | '/playground'
+    | '/super-memory'
     | '/users'
     | '/admin/gateway'
     | '/admin/users'
@@ -789,6 +801,7 @@ export interface RootRouteChildren {
   MemoriesRoute: typeof MemoriesRoute
   OnboardingRoute: typeof OnboardingRoute
   PlaygroundRoute: typeof PlaygroundRoute
+  SuperMemoryRoute: typeof SuperMemoryRoute
   UsersRoute: typeof UsersRouteWithChildren
   CompileNewRoute: typeof CompileNewRoute
   ConnectionsProfileIdRoute: typeof ConnectionsProfileIdRoute
@@ -807,6 +820,13 @@ declare module '@tanstack/react-router' {
       path: '/users'
       fullPath: '/users'
       preLoaderRoute: typeof UsersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/super-memory': {
+      id: '/super-memory'
+      path: '/super-memory'
+      fullPath: '/super-memory'
+      preLoaderRoute: typeof SuperMemoryRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/playground': {
@@ -1408,6 +1428,7 @@ const rootRouteChildren: RootRouteChildren = {
   MemoriesRoute: MemoriesRoute,
   OnboardingRoute: OnboardingRoute,
   PlaygroundRoute: PlaygroundRoute,
+  SuperMemoryRoute: SuperMemoryRoute,
   UsersRoute: UsersRouteWithChildren,
   CompileNewRoute: CompileNewRoute,
   ConnectionsProfileIdRoute: ConnectionsProfileIdRoute,

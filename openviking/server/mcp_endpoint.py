@@ -16,6 +16,7 @@ are extracted from HTTP request scope and propagated via contextvars.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextvars
 import dataclasses
@@ -87,6 +88,7 @@ from openviking.server.local_input_guard import (
 )
 from openviking.server.resource_ingest import ingest_temp_upload
 from openviking.server.routers.search import context_only_fields_error, resolve_search_filter
+from openviking.server.routers.super_memory import SearchRequest, memory_owner
 from openviking.server.skill_ingest import install_skills
 from openviking.server.temp_upload_store import TempUploadStore
 from openviking.server.upload_token_store import download_token_store, upload_token_store
@@ -2822,6 +2824,24 @@ async def forget(uri: str, recursive: bool = False) -> str:
     resolved_uri = _resolve_mcp_workspace_uri(uri, ctx)
     await service.fs.rm(resolved_uri, ctx=ctx, recursive=recursive)
     return f"Deleted: {resolved_uri}"
+
+
+# -- super memory ----------------------------------------------------------
+
+
+@_mcp_error_results()
+@mcp.tool(annotations=_READ_ONLY_TOOL_ANNOTATIONS)
+async def memories_recall(context: Context, search: SearchRequest) -> dict[str, Any]:
+    """List or search project memories, or open L2 details by IDs. Pass the current project ID."""
+    request = context.request_context.request
+    store = getattr(request.app.state, "super_memory", None)
+    if store is None:
+        raise FailedPreconditionError("Super Memory is disabled on this server")
+    owner = memory_owner(request, _get_ctx())
+    try:
+        return await asyncio.to_thread(store.search, owner, search)
+    except KeyError as exc:
+        raise NotFoundError(str(exc.args[0]), resource_type="memory result set") from exc
 
 
 # -- health ----------------------------------------------------------------

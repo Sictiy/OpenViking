@@ -1,0 +1,51 @@
+{
+  "name": "openviking-super-memory",
+  "publisher": "sictiy",
+  "displayName": "OpenViking Super Memory",
+  "description": "Recall and learn shared project memories in Breezell.",
+  "version": "0.1.1",
+  "license": "AGPL-3.0",
+  "repository": { "type": "git", "url": "https://github.com/Sictiy/OpenViking.git" },
+  "engines": { "vscode": "^1.90.0" },
+  "extensionKind": ["ui"],
+  "categories": ["Other"],
+  "main": "./extension.cjs",
+  "activationEvents": ["onStartupFinished"],
+  "breezell": {
+    "apiVersion": 1,
+    "permissions": ["chat.events", "chat.read", "chat.intercept", "agent.tools"],
+    "source": "open"
+  },
+  "contributes": {
+    "commands": [
+      { "command": "openvikingSuperMemory.status", "title": "OpenViking Super Memory: Check Connection" },
+      { "command": "openvikingSuperMemory.remember", "title": "OpenViking Super Memory: Remember a Note" }
+    ],
+    "configuration": {
+      "title": "OpenViking Super Memory",
+      "properties": {
+        "openvikingSuperMemory.enabled": { "type": "boolean", "default": true, "scope": "application", "description": "Enable OpenViking recall and turn capture in local workspaces." },
+        "openvikingSuperMemory.url": { "type": "string", "default": "", "scope": "application", "description": "Optional OpenViking service URL override. Uses shared client settings by default." }
+      }
+    },
+    "breezell": {
+      "tools": [{
+        "name": "ov_memories_recall",
+        "displayName": "OpenViking Memory Recall",
+        "description": "Search OpenViking Super Memory in this workspace. Pass ids to open full details. Use scope all for project and global memories.",
+        "modes": ["chat", "agent", "entanglement", "analyze", "teams"],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": { "type": "string" },
+            "ids": { "type": "array", "items": { "type": "string" }, "maxItems": 8 },
+            "within": { "type": "string" },
+            "scope": { "type": "string", "enum": ["workspace", "global", "all"] },
+            "level": { "type": "string", "enum": ["l0", "l1", "l2"] }
+          },
+          "additionalProperties": false
+        }
+      }]
+    }
+  }
+}

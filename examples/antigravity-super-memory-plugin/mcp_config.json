@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/memory-mcp.cjs"]
+    }
+  }
+}

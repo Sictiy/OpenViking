@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -408,6 +409,15 @@ class DeletionService:
             compile_cleanup = getattr(self._service, "compile_config_cleanup", None)
             if compile_cleanup is not None:
                 await run_to_completion(lambda: compile_cleanup(account_id, user_id))
+            workspace = getattr(self._service, "workspace_path", None)
+            if isinstance(workspace, Path):
+                from openviking.service.super_memory import SuperMemory, database_path
+
+                path = database_path(workspace)
+                if path.is_file():
+                    await run_to_completion(
+                        lambda: asyncio.to_thread(SuperMemory(path).delete_identity, account_id, user_id)
+                    )
             deleted = await run_to_completion(
                 lambda: self._manager.finish_deletion(account_id, user_id, task_id)
             )

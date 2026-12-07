@@ -479,6 +479,9 @@ class AccountStoreConfig(BaseModel):
 class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 1933
+    super_memory_enabled: bool = False
+    super_memory_model_extraction: bool = True
+    super_memory_local_embedding_model: str = ""
     workers: int = Field(default=1, ge=1)
     roles: List[Literal["api", "queue_worker", "scheduler"]] = Field(
         default_factory=lambda: ["api", "queue_worker", "scheduler"], min_length=1

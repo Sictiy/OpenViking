@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
@@ -367,6 +368,15 @@ class OpenVikingService:
     def vlm_resolver(self) -> Optional["VLMResolver"]:
         """The account-aware VLM resolver owned by this service instance."""
         return self._vlm_resolver
+
+    @property
+    def workspace_path(self) -> Path:
+        """Local storage root of this service, including constructor overrides."""
+        return Path(self._config.storage.workspace)
+
+    @property
+    def workspace_encrypted(self) -> bool:
+        return self._config.encryption.enabled
 
     def set_agent_evolution_config(self, config: AgentEvolutionConfig) -> None:
         """Set the legacy server value used as the cluster startup baseline."""

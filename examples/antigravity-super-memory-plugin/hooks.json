@@ -1,0 +1,6 @@
+{
+  "openviking-super-memory": {
+    "PreInvocation": [{ "command": "node ./scripts/turn-hook.cjs", "timeout": 5 }],
+    "Stop": [{ "command": "node ./scripts/turn-hook.cjs", "timeout": 18 }]
+  }
+}
