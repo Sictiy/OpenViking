@@ -116,6 +116,8 @@ def main():
 
     set_openviking_config(OpenVikingConfig.from_dict(config))
     app = create_app(config=load_server_config(str(marker)))
+    app.state.codex_history_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
+    app.state.codex_history_origin = f"http://127.0.0.1:{args.port}"
     server_lifespan = app.router.lifespan_context
 
     @asynccontextmanager

@@ -3,7 +3,7 @@
   "publisher": "sictiy",
   "displayName": "OpenViking Super Memory",
   "description": "Recall and learn shared project memories in Breezell.",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "license": "AGPL-3.0",
   "repository": { "type": "git", "url": "https://github.com/Sictiy/OpenViking.git" },
   "engines": { "vscode": "^1.90.0" },
@@ -38,12 +38,56 @@
           "type": "object",
           "properties": {
             "query": { "type": "string" },
+            "queries": { "type": "array", "items": { "type": "string" }, "maxItems": 8 },
+            "exact": { "type": "array", "items": { "type": "string" }, "maxItems": 8 },
             "ids": { "type": "array", "items": { "type": "string" }, "maxItems": 8 },
             "within": { "type": "string" },
             "scope": { "type": "string", "enum": ["workspace", "global", "all"] },
-            "level": { "type": "string", "enum": ["l0", "l1", "l2"] }
+            "level": { "type": "string", "enum": ["l0", "l1", "l2"] },
+            "kind": { "type": "string", "enum": ["memory", "skill", "resource", "trajectory", "experience"] },
+            "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
+            "state": { "type": "string", "enum": ["all", "active", "dormant", "stale"] },
+            "sort": { "type": "string", "enum": ["relevance", "newest", "oldest"] },
+            "offset": { "type": "integer", "minimum": 0 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+            "before": { "type": "number" },
+            "after": { "type": "number" },
+            "shared_projects": { "type": "array", "items": { "type": "string" }, "maxItems": 20 },
+            "semantic": { "type": "boolean" }
           },
           "additionalProperties": false
+        }
+      }, {
+        "name": "ov_remember",
+        "displayName": "Save OpenViking Memory",
+        "description": "Save a durable memory when the user requests it. Defaults to this project. Set global only when requested.",
+        "modes": ["chat", "agent", "entanglement", "analyze", "teams"],
+        "inputSchema": {
+          "type": "object", "required": ["l0", "l1", "l2"], "additionalProperties": false,
+          "properties": {
+            "l0": { "type": "string" }, "l1": { "type": "string" }, "l2": { "type": "string" },
+            "priority": { "type": "string", "enum": ["P0", "P1", "P2"] }, "global": { "type": "boolean" }
+          }
+        }
+      }, {
+        "name": "ov_set_resident",
+        "displayName": "Pin OpenViking Memory",
+        "description": "Pin or unpin a memory by ID when requested. Set global for a global memory.",
+        "modes": ["chat", "agent", "entanglement", "analyze", "teams"],
+        "inputSchema": {
+          "type": "object", "required": ["id", "pinned"], "additionalProperties": false,
+          "properties": {
+            "id": { "type": "string", "pattern": "^[a-f0-9]{32}$" }, "pinned": { "type": "boolean" }, "global": { "type": "boolean" }
+          }
+        }
+      }, {
+        "name": "ov_delete_memory",
+        "displayName": "Delete OpenViking Memory",
+        "description": "Delete a specific memory by ID only when the user requests deletion. Set global for a global memory.",
+        "modes": ["chat", "agent", "entanglement", "analyze", "teams"],
+        "inputSchema": {
+          "type": "object", "required": ["id"], "additionalProperties": false,
+          "properties": { "id": { "type": "string", "pattern": "^[a-f0-9]{32}$" }, "global": { "type": "boolean" } }
         }
       }]
     }

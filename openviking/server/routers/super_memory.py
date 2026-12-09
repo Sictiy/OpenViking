@@ -25,7 +25,8 @@ from openviking.server.auth import get_request_context
 from openviking.server.dependencies import get_service
 from openviking.server.identity import RequestContext, Role, is_delegated
 from openviking.server.models import Response
-from openviking.service.super_memory import classify, owner_key
+from openviking.service.codex_history import scan_codex_history
+from openviking.service.super_memory import TTL, classify, owner_key
 from openviking.session.memory.utils.json_parser import extract_json_content
 from openviking_cli.exceptions import PermissionDeniedError
 from openviking_cli.session.user_id import UserIdentifier
@@ -67,6 +68,11 @@ class AddRequest(Memory):
 class PinRequest(Payload):
     project: str = Field(default="", max_length=200)
     pinned: bool
+
+
+class ReviewRequest(Payload):
+    project: str = Field(default="", max_length=200)
+    kind: Literal["helpful", "outdated"]
 
 
 class SearchRequest(Payload):
@@ -134,6 +140,48 @@ class CompleteRequest(Turn):
     verification: Literal["unknown", "success", "recovered", "failure"] = "unknown"
     project_file_count: int | None = Field(default=None, ge=0)
     async_extract: bool = False
+
+
+class ImportTurnRef(Payload):
+    source: Literal["codex", "generic"]
+    session_id: str = Field(min_length=1, max_length=160)
+    turn_id: Identifier
+
+    @property
+    def thread(self) -> str:
+        return f"import:{self.source}:{self.session_id}"
+
+
+class ImportMessage(Utterance):
+    role: Literal["user", "assistant"]
+
+
+class ImportTurnRequest(ImportTurnRef):
+    project: Identifier
+    occurred_at: float = Field(gt=0)
+    messages: tuple[ImportMessage, ImportMessage]
+
+    @field_validator("messages")
+    @classmethod
+    def validate_roles(cls, messages):
+        if [message.role for message in messages] != ["user", "assistant"]:
+            raise ValueError("Expected one user message followed by one assistant message")
+        return messages
+
+
+class ImportStatusRequest(Payload):
+    project: Identifier
+    turns: list[ImportTurnRef] = Field(min_length=1, max_length=500)
+
+
+class CodexHistoryRequest(Payload):
+    project: Identifier | None = None
+    submit: bool = False
+
+
+class HistoricalComplete(CompleteRequest):
+    source: Literal["codex", "generic"]
+    occurred_at: float = Field(gt=0)
 
 
 class InjectedRequest(Turn):
@@ -644,6 +692,7 @@ async def status(
             "semantic_model": model,
             "queue_pending": counts["pending"],
             "queue_failed": counts["failed"],
+            **({"codex_history_scan": True} if _local_codex_identity(request, ctx) else {}),
         }
     )
 
@@ -710,6 +759,38 @@ async def pin(
     return _ok(await _run(request, ctx, "pin", body.project, memory_id, body.pinned))
 
 
+@router.get("/memories/{memory_id}/history")
+async def history(
+    request: Request,
+    response: HTTPResponse,
+    memory_id: Identifier,
+    ctx: RequestContext = Depends(get_request_context),
+    project: str = Query(default="", max_length=200),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return _ok(await _run(request, ctx, "history", project, memory_id))
+
+
+@router.post("/memories/{memory_id}/feedback")
+async def review(
+    request: Request,
+    memory_id: Identifier,
+    body: ReviewRequest,
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return _ok(await _run(request, ctx, "review", body.project, memory_id, body.kind))
+
+
+@router.post("/memories/{memory_id}/reverse")
+async def reverse_memory_turn(
+    request: Request,
+    memory_id: Identifier,
+    body: Turn,
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return _ok(await _run(request, ctx, "reverse", body, memory_id=memory_id))
+
+
 @router.delete("/memories/{memory_id}")
 async def remove(
     request: Request,
@@ -763,6 +844,118 @@ async def complete(
     return _ok(result)
 
 
+@router.post("/imports/turns/complete")
+async def import_turn(
+    request: Request,
+    body: ImportTurnRequest,
+    tasks: BackgroundTasks,
+    ctx: RequestContext = Depends(get_request_context),
+):
+    memory_owner(request, ctx)
+    now = request.app.state.super_memory.clock()
+    if body.occurred_at > now:
+        raise HTTPException(422, "The historical turn time is in the future")
+    return await complete(
+        request,
+        HistoricalComplete(
+            project=body.project,
+            thread=body.thread,
+            turn=body.turn_id,
+            source=body.source,
+            occurred_at=body.occurred_at,
+            messages=list(body.messages),
+            async_extract=body.occurred_at + TTL["P1"] > now,
+        ),
+        tasks,
+        ctx,
+    )
+
+
+@router.post("/imports/status")
+async def import_status(
+    request: Request,
+    body: ImportStatusRequest,
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return _ok(
+        await _run(
+            request,
+            ctx,
+            "import_status",
+            body.project,
+            [(turn.thread, turn.turn_id) for turn in body.turns],
+        )
+    )
+
+
+def _local_codex_identity(request, ctx):
+    return (
+        getattr(request.app.state, "codex_history_origin", None) is not None
+        and request.app.state.config.get_effective_auth_mode() == "dev"
+        and ctx.role == Role.ROOT
+        and ctx.account_id == "default"
+        and ctx.user.user_id == "default"
+        and not is_delegated(ctx)
+        and request.client is not None
+        and request.client.host == "127.0.0.1"
+    )
+
+
+@router.post("/imports/codex")
+async def import_local_codex(
+    request: Request,
+    body: CodexHistoryRequest,
+    tasks: BackgroundTasks,
+    response: HTTPResponse,
+    ctx: RequestContext = Depends(get_request_context),
+):
+    origin = getattr(request.app.state, "codex_history_origin", None)
+    if (
+        not _local_codex_identity(request, ctx)
+        or request.headers.get("host") != urlsplit(origin).netloc
+        or request.headers.get("origin") != origin
+        or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
+    ):
+        raise HTTPException(403, "Codex history scanning requires the local Studio session")
+    store = request.app.state.super_memory
+    drafts, files, skipped_files = await asyncio.to_thread(
+        scan_codex_history, request.app.state.codex_history_home, store.clock()
+    )
+    turns = {}
+    for draft in drafts:
+        if body.project and draft["project"] != body.project:
+            continue
+        turn = ImportTurnRequest.model_validate(draft)
+        turns.setdefault((turn.project, turn.session_id, turn.turn_id), turn)
+    eligible = await _run(request, ctx, "unimported_codex_turns", turns)
+    batch_size = 100
+    result = {
+        "files": files,
+        "skippedFiles": skipped_files,
+        "eligible": len(eligible),
+        "projects": len({key[0] for key in eligible}),
+        "batchSize": batch_size,
+        "groups": [],
+        "rejected": 0,
+    }
+    if body.submit:
+        groups = {}
+        # Pick the newest turns in the scan, then process each project's history in time order.
+        newest = sorted((turns[key] for key in eligible), key=lambda turn: turn.occurred_at)[-batch_size:]
+        for turn in newest:
+            try:
+                await import_turn(request, turn, tasks, ctx)
+            except HTTPException:
+                result["rejected"] += 1
+                continue
+            groups.setdefault(turn.project, []).append(
+                {"source": turn.source, "session_id": turn.session_id, "turn_id": turn.turn_id}
+            )
+        result["groups"] = [{"target": project, "accepted": refs} for project, refs in groups.items()]
+    response.headers["Cache-Control"] = "private, no-store"
+    return _ok(result)
+
+
 async def _job_payload(body, ctx):
     payload = body.model_dump(mode="json")
     for message in payload["messages"]:
@@ -798,6 +991,7 @@ async def _start_extraction_worker(app, scope, *, recover=False):
     if not hasattr(state, "super_memory_extractions"):
         state.super_memory_extractions = {}
         state.super_memory_extraction_lock = asyncio.Lock()
+        state.super_memory_history_limit = asyncio.Semaphore(2)
     workers = state.super_memory_extractions
     lock = state.super_memory_extraction_lock
     store = state.super_memory
@@ -822,7 +1016,12 @@ async def _start_extraction_worker(app, scope, *, recover=False):
                     continue
                 try:
                     payload = json.loads(job["payload"])
-                    body = CompleteRequest.model_validate(payload["request"])
+                    request_model = (
+                        HistoricalComplete
+                        if "source" in payload["request"]
+                        else CompleteRequest
+                    )
+                    body = request_model.model_validate(payload["request"])
                     ctx = RequestContext(
                         UserIdentifier(payload["account_id"], payload["user_id"]), Role.USER
                     )
@@ -839,7 +1038,11 @@ async def _start_extraction_worker(app, scope, *, recover=False):
                     request = Request({"type": "http", "app": app})
                     result = await _run(request, ctx, "completed", body)
                     if not result:
-                        result = await _complete(request, body, ctx, True, job_attempt=attempt)
+                        if isinstance(body, HistoricalComplete):
+                            async with state.super_memory_history_limit:
+                                result = await _complete(request, body, ctx, True, job_attempt=attempt)
+                        else:
+                            result = await _complete(request, body, ctx, True, job_attempt=attempt)
                     if result["status"] == "completed":
                         await _index_written(request, ctx, result["ids"])
                 except Exception as exc:
@@ -863,13 +1066,21 @@ async def _start_extraction_worker(app, scope, *, recover=False):
 
 
 async def _complete(request, body, ctx, use_model, *, job_attempt=None):
+    historical = isinstance(body, HistoricalComplete)
+    if historical and body.occurred_at + TTL["P1"] <= request.app.state.super_memory.clock():
+        # Automatic extraction currently produces only P1 and P2 memories.
+        return await _run(request, ctx, "complete", body, [], job_attempt=job_attempt)
+    if job_attempt is None and body.checks:
+        body = body.model_copy(
+            update={"checks": [(await _sanitize(check, ctx))[:1000] for check in body.checks]}
+        )
     model_turn = use_model and body.candidates is None
     given = (
         await _run(request, ctx, "given_memories", body) if model_turn and body.snapshot_id else ()
     )
     previous = (
         await _run(request, ctx, "latest_turn_context", body.project, body.thread, body.turn)
-        if model_turn
+        if model_turn and not historical
         else None
     )
     titles = (

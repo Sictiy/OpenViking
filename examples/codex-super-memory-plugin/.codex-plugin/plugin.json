@@ -1,6 +1,6 @@
 {
   "name": "openviking-super-memory",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "Shared project memory for Codex and Breezell using an OpenViking service.",
   "author": { "name": "Sictiy" },
   "repository": "https://github.com/Sictiy/OpenViking",

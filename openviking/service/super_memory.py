@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
 CREATE TABLE IF NOT EXISTS turn_writes (
     owner TEXT NOT NULL, project TEXT NOT NULL, thread TEXT NOT NULL, turn TEXT NOT NULL,
     revision INTEGER NOT NULL, changes TEXT NOT NULL, reversed INTEGER NOT NULL DEFAULT 0,
+    evidence TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY(owner, project, thread, turn, revision)
 );
 CREATE TABLE IF NOT EXISTS extraction_jobs (
@@ -202,6 +203,10 @@ class SuperMemory:
                 db.execute("ALTER TABLE memory ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
             if "meta" not in columns:
                 db.execute("ALTER TABLE memory ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'")
+            if "evidence" not in {
+                row["name"] for row in db.execute("PRAGMA table_info(turn_writes)")
+            }:
+                db.execute("ALTER TABLE turn_writes ADD COLUMN evidence TEXT NOT NULL DEFAULT '{}'")
 
     @contextmanager
     def _connection(self, write=False):
@@ -258,8 +263,8 @@ class SuperMemory:
             "utility": row["utility"],
         }
 
-    def _insert(self, db, owner, project, content, priority, thread=None):
-        now = self.clock()
+    def _insert(self, db, owner, project, content, priority, thread=None, occurred_at=None):
+        created = self.clock() if occurred_at is None else occurred_at
         memory_id = uuid.uuid4().hex
         db.execute(
             """INSERT INTO memory(id,owner,project,content,title_key,priority,managed,
@@ -273,9 +278,9 @@ class SuperMemory:
                 _key(content["l0"]),
                 priority,
                 int(thread is None),
-                now,
-                now,
-                _expiry(priority, now),
+                created,
+                created,
+                _expiry(priority, created),
                 thread,
                 memory_id,
             ),
@@ -285,6 +290,97 @@ class SuperMemory:
     def add(self, owner, project, content, priority):
         with self._connection(write=True) as db:
             return self._insert(db, owner, project, content, priority)
+
+    def history(self, owner, project, memory_id):
+        with self._connection() as db:
+            memory = db.execute(
+                "SELECT * FROM memory WHERE id=? AND owner=? AND project=?",
+                (memory_id, owner, project),
+            ).fetchone()
+            if memory is None:
+                raise KeyError(memory_id)
+            turns = []
+            for row in db.execute(
+                """SELECT project,thread,turn,revision,reversed,evidence,
+                          json_extract(changes, ?) AS change
+                   FROM turn_writes WHERE owner=? AND project=? AND json_type(changes, ?)='object'
+                   ORDER BY rowid DESC LIMIT 20""",
+                (f"$.{memory_id}", owner, project, f"$.{memory_id}"),
+            ):
+                turn = dict(row)
+                change = json.loads(turn.pop("change"))
+                turn["evidence"] = json.loads(turn["evidence"])
+                turn["created"] = change["previous"] is None
+                turn["can_reverse"] = (
+                    not turn["reversed"] and change["version"] == memory["version"]
+                )
+                turns.append(turn)
+            events = []
+            for row in db.execute(
+                """SELECT e.project,e.thread,e.turn,e.revision,e.kind,e.created,e.active,s.payload
+                   FROM events e LEFT JOIN snapshots s ON s.owner=? AND s.project=e.project
+                   AND s.thread=e.thread AND s.turn=e.turn AND s.revision=e.revision
+                   WHERE e.memory_id=? ORDER BY e.created DESC,e.rowid DESC LIMIT 30""",
+                (owner, memory_id),
+            ):
+                event = dict(row)
+                snapshot = event.pop("payload")
+                if snapshot and event["kind"] in ("recalled", "injected"):
+                    entry = next(
+                        (
+                            entry
+                            for entry in json.loads(snapshot)["entries"]
+                            if entry["id"] == memory_id
+                        ),
+                        None,
+                    )
+                    if entry:
+                        event.update(
+                            {key: entry[key] for key in ("source", "tier", "score") if key in entry}
+                        )
+                events.append(event)
+            links = [
+                dict(row)
+                for row in db.execute(
+                    """SELECT m.id, m.project, json_extract(m.content, '$.l0') AS title, l.relation,
+                          CASE WHEN l.source=? THEN 'outgoing' ELSE 'incoming' END AS direction
+                   FROM lineage l JOIN memory m ON m.id=CASE WHEN l.source=? THEN l.target ELSE l.source END
+                   WHERE (l.source=? OR l.target=?) AND m.owner=?
+                   ORDER BY m.updated DESC LIMIT 20""",
+                    (memory_id, memory_id, memory_id, memory_id, owner),
+                )
+            ]
+            return {"turns": turns, "events": events, "links": links}
+
+    def review(self, owner, project, memory_id, kind):
+        with self._connection(write=True) as db:
+            row = db.execute(
+                "SELECT * FROM memory WHERE id=? AND owner=? AND project=?",
+                (memory_id, owner, project),
+            ).fetchone()
+            if row is None:
+                raise KeyError(memory_id)
+            now = self.clock()
+            event = "user_confirmed" if kind == "helpful" else "user_correction"
+            saved = db.execute(
+                """INSERT OR IGNORE INTO events(memory_id,project,thread,turn,revision,kind,created)
+                   VALUES (?,?,'studio-review',?,1,?,?)""",
+                (memory_id, project, row["version"], event, now),
+            ).rowcount
+            if not saved:
+                return self._view(row, now=now)
+            if kind == "outdated" and not row["stale"]:
+                meta = json.loads(row["meta"])
+                meta.update(invalidated_at=now, invalidated_reason="Marked outdated in Studio.")
+                db.execute(
+                    "UPDATE memory SET stale=1,dormant=1,meta=?,updated=? WHERE id=?",
+                    (_dump(meta), now, memory_id),
+                )
+            row = db.execute("SELECT * FROM memory WHERE id=?", (memory_id,)).fetchone()
+            self._update_outcome(db, row, event)
+            return self._view(
+                db.execute("SELECT * FROM memory WHERE id=?", (memory_id,)).fetchone(), now=now
+            )
 
     def pin(self, owner, project, memory_id, pinned):
         with self._connection(write=True) as db:
@@ -767,14 +863,18 @@ class SuperMemory:
     @staticmethod
     def _completed(db, key):
         previous = db.execute(
-            "SELECT changes,reversed FROM turn_writes WHERE (owner,project,thread,turn,revision)=(?,?,?,?,?)",
+            "SELECT changes,reversed,evidence FROM turn_writes WHERE (owner,project,thread,turn,revision)=(?,?,?,?,?)",
             key,
         ).fetchone()
         if previous:
-            return {
+            result = {
                 "status": "reversed" if previous["reversed"] else "completed",
                 "ids": list(json.loads(previous["changes"])),
             }
+            evidence = json.loads(previous["evidence"])
+            if "source" in evidence:
+                result.update(expired=evidence["expired"], expired_turn=evidence["expired_turn"])
+            return result
 
     def completed(self, owner, request):
         key = self._turn_key(owner, request)
@@ -783,6 +883,46 @@ class SuperMemory:
             if not previous:
                 self._load_snapshot(db, key, request.snapshot_id)
             return previous
+
+    def import_status(self, owner, project, turns):
+        results = []
+        with self._connection() as db:
+            for thread, turn in turns:
+                key = (owner, project, thread, turn, 1)
+                result = self._completed(db, key)
+                if result is None:
+                    job = db.execute(
+                        "SELECT status FROM extraction_jobs WHERE (owner,project,thread,turn,revision)=(?,?,?,?,?)",
+                        key,
+                    ).fetchone()
+                    status = "missing" if job is None else job["status"]
+                    result = {"status": status, "ids": []}
+                results.append(result)
+        return results
+
+    def unimported_codex_turns(self, owner, turns):
+        available = []
+        with self._connection() as db:
+            for project, session, turn in turns:
+                imported = (owner, project, f"import:codex:{session}", turn, 1)
+                if self._completed(db, imported):
+                    continue
+                ids = (f"import:codex:{session}", f"codex:{session}")
+                args = (owner, project, turn, *ids)
+                if db.execute(
+                    """SELECT 1 FROM extraction_jobs WHERE owner=? AND project=? AND turn=?
+                       AND thread IN (?,?) AND status IN ('pending','running','cancelled')""",
+                    args,
+                ).fetchone():
+                    continue
+                if db.execute(
+                    """SELECT 1 FROM turn_writes WHERE owner=? AND project=? AND turn=?
+                       AND thread IN (?,?) AND (reversed=1 OR changes<>'{}')""",
+                    args,
+                ).fetchone():
+                    continue
+                available.append((project, session, turn))
+        return available
 
     def latest_turn_context(self, owner, project, thread, before_turn):
         with self._connection() as db:
@@ -957,8 +1097,8 @@ class SuperMemory:
         job_attempt=None,
     ):
         key = self._turn_key(owner, request)
-        now = self.clock()
         with self._connection(write=True) as db:
+            now = self.clock()
             if (
                 job_attempt is not None
                 and not db.execute(
@@ -998,6 +1138,8 @@ class SuperMemory:
                 if row:
                     invalidations.setdefault(memory_id, (row, reason.strip()[:300]))
             changes = {}
+            occurred_at = getattr(request, "occurred_at", None)
+            expired = 0
             seen = set()
             for index, candidate in enumerate(candidates[:6]):
                 priority = classify(candidate)
@@ -1020,6 +1162,9 @@ class SuperMemory:
                     if request.verification == "failure":
                         continue
                     priority = "P2"
+                if occurred_at is not None and occurred_at + TTL[priority] <= now:
+                    expired += 1
+                    continue
                 matching = db.execute(
                     "SELECT * FROM memory WHERE owner=? AND project=? AND title_key=? ORDER BY updated DESC",
                     (owner, request.project, title),
@@ -1082,14 +1227,26 @@ class SuperMemory:
                     content["kind"] = "experience"
                 if previous is None:
                     memory_id = self._insert(
-                        db, owner, request.project, content, priority, request.thread
+                        db,
+                        owner,
+                        request.project,
+                        content,
+                        priority,
+                        request.thread,
+                        occurred_at,
                     )
                     changes[memory_id] = {"previous": None, "version": memory_id}
                     continue
                 memory_id = previous["id"]
                 priority = min(priority, previous["priority"])
-                if memory_id in changes:
+                if memory_id in changes or (
+                    occurred_at is not None and previous["updated"] > occurred_at
+                ):
                     continue
+                updated = now if occurred_at is None else occurred_at
+                expires = _expiry(priority, updated)
+                if occurred_at is not None and previous["expires"] is not None:
+                    expires = max(expires, previous["expires"])
                 version = uuid.uuid4().hex
                 changes[memory_id] = {
                     "previous": dict(previous),
@@ -1102,9 +1259,9 @@ class SuperMemory:
                         _dump(content),
                         _key(content["l0"]),
                         priority,
-                        _expiry(priority, now),
+                        expires,
                         _restored_meta(previous, now),
-                        now,
+                        updated,
                         request.thread,
                         version,
                         memory_id,
@@ -1142,12 +1299,8 @@ class SuperMemory:
                 outcome = (
                     "verified_failure" if request.verification == "failure" else "verified_success"
                 )
-                checked = {
-                    entry["id"]
-                    for entry in (snapshot or {}).get("entries", ())
-                    if entry["kind"] == "experience"
-                } | changes.keys()
-                for memory_id in checked:
+                # Verification describes this turn's results. Recalled experiences need their own feedback.
+                for memory_id in changes:
                     row = db.execute(
                         "SELECT * FROM memory WHERE id=? AND owner=?", (memory_id, owner)
                     ).fetchone()
@@ -1157,9 +1310,20 @@ class SuperMemory:
                             (memory_id, *key[1:], outcome, now),
                         )
                         self._update_outcome(db, row, outcome)
+            evidence = {"verification": request.verification, "checks": request.checks, "time": now}
+            result = {"status": "completed", "ids": list(changes)}
+            if occurred_at is not None:
+                result.update(expired=expired, expired_turn=occurred_at + TTL["P1"] <= now)
+                evidence.update(
+                    source=request.source,
+                    occurred_at=occurred_at,
+                    expired=result["expired"],
+                    expired_turn=result["expired_turn"],
+                )
             db.execute(
-                "INSERT INTO turn_writes(owner,project,thread,turn,revision,changes) VALUES (?,?,?,?,?,?)",
-                (*key, _dump(changes)),
+                """INSERT INTO turn_writes(owner,project,thread,turn,revision,changes,evidence)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (*key, _dump(changes), _dump(evidence)),
             )
             if reaction:
                 context, kind = reaction
@@ -1167,7 +1331,7 @@ class SuperMemory:
                 self._feedback(db, previous_key, context["snapshot_id"], context["target_ids"], kind)
             if changes:
                 self._compact(db, owner, request.project, request.project_file_count)
-            return {"status": "completed", "ids": list(changes)}
+            return result
 
     @staticmethod
     def _load_snapshot(db, key, snapshot_id):
@@ -1300,18 +1464,28 @@ class SuperMemory:
             (priority, 1 if row["stale"] else dormant, utility, expires, last_injected, row["id"]),
         )
 
-    def reverse(self, owner, request):
+    def reverse(self, owner, request, *, memory_id=None):
         key = self._turn_key(owner, request)
         with self._connection(write=True) as db:
+            journal = db.execute(
+                "SELECT changes,reversed FROM turn_writes WHERE (owner,project,thread,turn,revision)=(?,?,?,?,?)",
+                key,
+            ).fetchone()
+            if memory_id is not None:
+                row = db.execute(
+                    "SELECT version FROM memory WHERE id=? AND owner=? AND project=?",
+                    (memory_id, owner, request.project),
+                ).fetchone()
+                change = json.loads(journal["changes"]).get(memory_id) if journal else None
+                if row is None or change is None:
+                    raise KeyError(memory_id)
+                if journal["reversed"] or row["version"] != change["version"]:
+                    raise ValueError("This memory no longer has the selected turn revision")
             job = db.execute(
                 """UPDATE extraction_jobs SET status='cancelled', payload='{}', error='', updated=?
                    WHERE (owner,project,thread,turn,revision)=(?,?,?,?,?) AND status<>'cancelled'""",
                 (self.clock(), *key),
             )
-            journal = db.execute(
-                "SELECT changes,reversed FROM turn_writes WHERE (owner,project,thread,turn,revision)=(?,?,?,?,?)",
-                key,
-            ).fetchone()
             if journal and journal["reversed"]:
                 return {"reversed": False, "preserved": []}
             if journal is None:
@@ -1321,7 +1495,10 @@ class SuperMemory:
                 ).fetchone()
                 if not known and not job.rowcount:
                     return {"reversed": False, "preserved": []}
-                db.execute("INSERT INTO turn_writes VALUES (?,?,?,?,?,'{}',1)", key)
+                db.execute(
+                    "INSERT INTO turn_writes(owner,project,thread,turn,revision,changes,reversed) VALUES (?,?,?,?,?,'{}',1)",
+                    key,
+                )
             rows = {row["id"]: row for row in self._visible(db, owner, request.project)}
             reversed_versions = {
                 change["version"]: change["previous"]

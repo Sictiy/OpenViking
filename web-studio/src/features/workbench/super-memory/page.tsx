@@ -20,6 +20,8 @@ import {
 import { RefreshCwIcon, SearchIcon } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { MemoryHistory } from './memory-history'
+import { MemoryImport } from './memory-import'
 
 const PAGE_SIZE = 20
 const MEMORIES_URL = '/api/v1/super-memory/memories'
@@ -68,6 +70,7 @@ type SuperMemoryStatus = {
   semantic_model: string | null
   queue_pending: number
   queue_failed: number
+  codex_history_scan?: boolean
 }
 
 type VlmSettings = {
@@ -104,6 +107,7 @@ function MemoryLibrary({ scopeKey }: { scopeKey: string }) {
   const [pinnedOnly, setPinnedOnly] = useState(false)
   const [offset, setOffset] = useState(0)
   const [showCreate, setShowCreate] = useState(false)
+  const [showImport, setShowImport] = useState(false)
   const [showVlmSettings, setShowVlmSettings] = useState(false)
   const [clearApiKey, setClearApiKey] = useState(false)
   const [apiKey, setApiKey] = useState('')
@@ -282,6 +286,13 @@ function MemoryLibrary({ scopeKey }: { scopeKey: string }) {
             {t('refresh')}
           </Button>
           <Button
+            variant="outline"
+            aria-expanded={showImport}
+            onClick={() => setShowImport(!showImport)}
+          >
+            {t('imports.title')}
+          </Button>
+          <Button
             aria-expanded={showCreate}
             disabled={createMemory.isPending}
             onClick={() => {
@@ -293,6 +304,14 @@ function MemoryLibrary({ scopeKey }: { scopeKey: string }) {
           </Button>
         </div>
       </header>
+      <div hidden={!showImport}>
+        <MemoryImport
+          project={project}
+          projects={projects}
+          scopeKey={scopeKey}
+          scanCodex={runtime?.codex_history_scan === true}
+        />
+      </div>
       {runtime && (
         <div className="grid gap-3">
           <div role="status" className="flex flex-wrap items-center gap-2">
@@ -712,6 +731,7 @@ function MemoryLibrary({ scopeKey }: { scopeKey: string }) {
                         {item.l2}
                       </div>
                     </details>
+                    <MemoryHistory id={item.id} project={item.project ?? ''} stale={item.state === 'stale'} scopeKey={scopeKey} />
                     {changeMemory.variables?.item.id === item.id &&
                       changeMemory.error && (
                         <ErrorMessage error={changeMemory.error} />

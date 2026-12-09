@@ -1,6 +1,8 @@
 {
   "openviking-super-memory": {
     "PreInvocation": [{ "command": "node ./scripts/turn-hook.cjs", "timeout": 5 }],
+    "PostInvocation": [{ "command": "node ./scripts/turn-hook.cjs", "timeout": 3 }],
+    "PostToolUse": [{ "matcher": "read_file|write_file|edit_file|run_command", "hooks": [{ "command": "node ./scripts/turn-hook.cjs", "timeout": 3 }] }],
     "Stop": [{ "command": "node ./scripts/turn-hook.cjs", "timeout": 18 }]
   }
 }

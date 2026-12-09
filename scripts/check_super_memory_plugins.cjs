@@ -9,15 +9,20 @@ const path = require('node:path');
 const Module = require('node:module');
 const { spawnSync } = require('node:child_process');
 
+const failedRecallPrompt = '记住：召回暂时失败时也保存本条测试记忆';
+
 function traceFetch(record) {
     const fetch = globalThis.fetch;
     globalThis.fetch = async (url, options) => {
-        const response = await fetch(url, options);
         const endpoint = new URL(url);
+        const action = endpoint.pathname.split('/api/v1/super-memory/')[1];
+        const body = options.body == null ? undefined : JSON.parse(options.body);
+        const response = action === 'turns/begin' && body?.query === failedRecallPrompt
+            ? Response.json({ status: 'error' }, { status: 503 }) : await fetch(url, options);
         await record({
-            action: endpoint.pathname.split('/api/v1/super-memory/')[1], search: endpoint.search,
+            action, search: endpoint.search,
             method: options.method, contentType: options.headers['Content-Type'],
-            body: options.body == null ? undefined : JSON.parse(options.body),
+            body,
             status: response.status, result: (await response.clone().json()).result,
         });
         return response;
@@ -106,7 +111,7 @@ async function main() {
                     ? { subagent: { leadConversationId: 'fixture-breezell' }, messages: [...childMessages] }
                     : { messages: [...messages] };
             },
-        }, tools: { register(name, tool) { handlers.tool = tool; return disposable; } } },
+        }, tools: { register(name, tool) { handlers[name] = tool; return disposable; } } },
     };
     const load = Module._load;
     try {
@@ -118,9 +123,15 @@ async function main() {
     const codexPrompt = `记住：${fromCodex}`;
     assert(hook('UserPromptSubmit', 'codex-1', { prompt: codexPrompt }).hookSpecificOutput);
     assert.equal(codexRequests().find((entry) => entry.action === 'turns/begin').body.semantic, true);
+    const childScope = hook('SubagentStart', 'codex-1', { agent_id: 'fixture-child' });
+    assert(childScope.hookSpecificOutput.additionalContext.includes(project));
+    assert.deepEqual(hook('PostToolUse', 'codex-1', {
+        tool_name: 'apply_patch', tool_input: { command: '*** Update File: open.js\n+function trackedSymbol() {}\n*** Add File: ../../outside.js' },
+        tool_response: 'Success. Updated the following files:\nM open.js',
+    }), {});
     assert.deepEqual(hook('Stop', 'codex-1', { last_assistant_message: '已记住该项目约定。' }), {});
     const codexComplete = codexRequests().find((entry) => entry.action === 'turns/complete');
-    assert.equal(codexComplete.body.async_extract, true);
+    assert.equal(codexComplete.body.candidates[0].l2, fromCodex);
     const breezellQuery = await handlers.send({ conversationId: 'fixture-breezell', text: fromCodex });
     assert(breezellQuery.context.includes(fromCodex), breezellQuery.context);
     assert.match(breezellQuery.context, /ov_memories_recall.*spawn_subagent\.task or launch_analysis\.instruction/s);
@@ -146,8 +157,8 @@ async function main() {
     assert.deepEqual(secondBegin.body.recent_turns, [fromCodex, prompt]);
     assert.notEqual(firstBegin.result.id, secondBegin.result.id);
 
-    const start = async (turnId, begin) => {
-        messages.push({ kind: 'user', text: prompt });
+    const start = async (turnId, begin, text = prompt) => {
+        messages.push({ kind: 'user', text });
         const injected = nextRequest('turns/injected');
         handlers.start({ turnId });
         const receipt = await injected;
@@ -167,8 +178,7 @@ async function main() {
         assert.equal(complete.status, 200);
         assert.equal(complete.body.turn, begin.body.turn);
         assert.equal(complete.body.snapshot_id, begin.result.id);
-        assert.equal(complete.body.async_extract, true);
-        assert.deepEqual(complete.body.messages, [{ role: 'user', content: prompt }, { role: 'assistant', content: reply }]);
+        assert.equal(complete.body.candidates[0].l2, fromBreezell);
     }
 
     // A delegated prompt cannot claim a pending user send whose conversation is unknown.
@@ -203,6 +213,8 @@ async function main() {
     const recalled = hook('UserPromptSubmit', 'codex-2', { prompt: fromBreezell });
     assert(recalled.hookSpecificOutput.additionalContext.includes(fromBreezell));
     assert.deepEqual(codexRequests().find((entry) => entry.body?.turn === 'codex-2').body.recent_turns, [codexPrompt, fromChild]);
+    assert.deepEqual(codexRequests().find((entry) => entry.body?.turn === 'codex-2').body.touched_paths, ['src/open.js']);
+    assert.deepEqual(codexRequests().find((entry) => entry.body?.turn === 'codex-2').body.symbols, ['trackedSymbol']);
     const responses = mcp([
         { method: 'initialize', params: { protocolVersion: '2025-11-25' } }, { method: 'tools/list' },
         call('memories_recall', { project, query: fromBreezell }),
@@ -213,11 +225,17 @@ async function main() {
     assert.equal(codexRequests().at(-1).body.semantic, false);
     const token = { isCancellationRequested: false, onCancellationRequested: () => disposable };
     for (const input of [{ query: fromBreezell }, { query: fromBreezell, semantic: false }]) {
-        const result = await handlers.tool.invoke(input, token);
+        const result = await handlers.ov_memories_recall.invoke(input, token);
         assert.equal(typeof result, 'string');
         assert(result.includes(fromBreezell));
         assert.equal(breezellRequests.at(-1).body.semantic, input.semantic ?? true);
     }
+    const toolNote = { l0: 'Breezell MCP fixture', l1: 'Breezell MCP fixture', l2: 'Breezell MCP fixture' };
+    const toolMemory = JSON.parse(await handlers.ov_remember.invoke(toolNote, token));
+    assert.equal(breezellRequests.at(-1).body.project, project);
+    const pinnedTool = JSON.parse(await handlers.ov_set_resident.invoke({ id: toolMemory.id, pinned: true }, token));
+    assert.equal(pinnedTool.resident, true);
+    assert.deepEqual(JSON.parse(await handlers.ov_delete_memory.invoke({ id: toolMemory.id }, token)), { deleted: true });
     const tools = responses.find((line) => line.id === 1).result.tools;
     const recall = tools.find((tool) => tool.name === 'memories_recall').inputSchema.properties;
     for (const field of ['exact', 'kind', 'sort', 'after', 'before', 'offset', 'shared_projects', 'semantic']) assert(recall[field], field);
@@ -244,20 +262,28 @@ async function main() {
     assert.equal(deleteRequest.method, 'DELETE');
     assert.equal(deleteRequest.body, undefined);
     assert.equal(deleteRequest.contentType, undefined);
-    assert.deepEqual(hook('Interrupt', 'codex-2', {}), {});
+    for (const exit of [1, 0]) hook('PostToolUse', 'codex-2', {
+        tool_name: 'Bash', tool_use_id: `test-${exit}`,
+        tool_input: { command: 'npm test -- --fixture' }, tool_response: { exit_code: exit },
+    });
+    hook('PostToolUse', 'codex-2', { tool_name: 'Bash', tool_use_id: 'unverified',
+        tool_input: { command: 'npm run build' }, tool_response: 'Build passed.' });
+    hook('Stop', 'codex-2', { last_assistant_message: 'The checks completed.' });
+    assert.equal(codexRequests().at(-1).body.verification, 'recovered');
+    assert.deepEqual(codexRequests().at(-1).body.checks, ['npm test · exit 0 (passed on retry)']);
 
     const antigravityRoot = path.resolve('dist/super-memory/antigravity/openviking-super-memory');
-    const transcriptPath = path.join(root, 'brain', 'fixture-antigravity', '.system_generated', 'logs', 'transcript.jsonl');
+    const transcriptPath = path.join(root, 'brain', 'fixture-antigravity', '.system_generated', 'logs', 'transcript_full.jsonl');
     fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
     fs.writeFileSync(transcriptPath, '');
-    const antigravityHook = (hookEventName, lastUserInput, fields) => {
+    const antigravityHook = (hookEventName, lastUserInput, fields, expectedError = '') => {
         const result = spawnSync(process.execPath, ['--require', __filename, path.join(antigravityRoot, 'scripts/turn-hook.cjs')], {
             env: codexEnv, encoding: 'utf8', timeout: 20000, input: JSON.stringify({
                 hookEventName, lastUserInput, cwd: subdirectory, conversationId: 'fixture-antigravity', transcriptPath, ...fields,
             }),
         });
         assert.equal(result.status, 0, result.stderr || result.error?.message);
-        assert.equal(result.stderr, '');
+        assert.equal(result.stderr.trim(), expectedError);
         return JSON.parse(result.stdout);
     };
     const fromAntigravity = '青枫校验任务固定使用 maple-validation 配置';
@@ -265,24 +291,64 @@ async function main() {
     const before = antigravityHook('PreInvocation', antigravityPrompt, { invocationNum: 0 });
     assert(before.injectSteps[0].systemMessage.systemMessage.includes(fromCodex));
     assert.deepEqual(antigravityHook('PreInvocation', antigravityPrompt, { invocationNum: 1 }), {});
+    assert.deepEqual(antigravityHook('PostInvocation', antigravityPrompt, { invocationNum: 1 }), {});
+    assert.equal(codexRequests().at(-1).action, 'turns/injected');
+    assert.deepEqual(antigravityHook('PostToolUse', antigravityPrompt, { toolCall: { name: 'read_file', args: { Path: path.join(subdirectory, 'open.js') } } }), {});
     assert.equal(antigravityHook('Stop', antigravityPrompt, { fullyIdle: true, terminationReason: 'NO_TOOL_CALL' }).decision, 'allow');
     const [fromAntigravityResult] = mcp([call('memories_recall', { project, query: fromAntigravity })]);
     assert(toolResult(fromAntigravityResult).items.some((item) => item.l2 === fromAntigravity || item.l1 === fromAntigravity));
 
     const otherPrompt = '执行校验';
     antigravityHook('PreInvocation', otherPrompt, { invocationNum: 2 });
-    fs.appendFileSync(transcriptPath, JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', content: '校验通过。' }) + '\n');
+    assert.deepEqual(codexRequests().at(-1).body.recent_turns, [antigravityPrompt]);
+    assert.deepEqual(codexRequests().at(-1).body.touched_paths, ['src/open.js']);
+    antigravityHook('PostToolUse', otherPrompt, { stepIdx: 8, toolCall: { id: 'test-tool', name: 'run_command', args: { CommandLine: 'pytest -q' } } });
+    fs.appendFileSync(transcriptPath, [
+        { type: 'GENERIC', status: 'DONE', step_index: 8, content: 'Created At: fixture\nCompleted At: fixture\nCommand exited with code 0.\n\nCommand output:\nprivate test output' },
+        { type: 'PLANNER_RESPONSE', source: 'MODEL', content: '校验通过。' },
+    ].map(JSON.stringify).join('\n') + '\n');
     antigravityHook('Stop', otherPrompt, { fullyIdle: false, terminationReason: 'NO_TOOL_CALL' });
     assert.equal(codexRequests().at(-1).action, 'turns/begin');
     antigravityHook('Stop', otherPrompt, { fullyIdle: true, terminationReason: 'NO_TOOL_CALL' });
     assert.deepEqual(codexRequests().at(-1).body.messages, [
         { role: 'user', content: otherPrompt }, { role: 'assistant', content: '校验通过。' },
     ]);
+    assert.deepEqual(codexRequests().at(-1).body.checks, ['pytest · exit 0']);
+    assert.equal(codexRequests().at(-1).body.trajectory.l2, 'pytest · exit 0');
     const cancelled = '记住：取消的回合不应保存';
     antigravityHook('PreInvocation', cancelled, { invocationNum: 3 });
     antigravityHook('Stop', cancelled, { fullyIdle: true, terminationReason: 'USER_CANCELED' });
     assert.equal(codexRequests().at(-1).action, 'turns/reverse');
-    console.log('PASS Breezell, Codex and Antigravity shared recall, capture, cancellation and MCP');
+    const failedCodex = hook('UserPromptSubmit', 'codex-unavailable', { prompt: failedRecallPrompt });
+    assert.match(failedCodex.systemMessage, /unavailable/);
+    assert.deepEqual(hook('Stop', 'codex-unavailable', {}), {});
+    assert.equal(codexRequests().at(-1).body.snapshot_id, undefined);
+    assert.equal(codexRequests().at(-1).status, 200);
+
+    const failedBreezell = await handlers.send({ conversationId: 'fixture-breezell', text: failedRecallPrompt });
+    assert(failedBreezell.context.includes(project));
+    messages.push({ kind: 'user', text: failedRecallPrompt });
+    handlers.start({ turnId: 'breezell-unavailable' });
+    await handlers.finish({ turnId: 'breezell-unavailable', outcome: 'completed' });
+    assert.equal(breezellRequests.at(-1).body.snapshot_id, undefined);
+    assert.equal(breezellRequests.at(-1).action, 'turns/complete');
+    assert.equal(breezellRequests.at(-1).status, 200);
+    antigravityHook('PreInvocation', failedRecallPrompt, { invocationNum: 4 },
+        'OpenViking Super Memory recall failed. The completed turn can still be saved.');
+    antigravityHook('Stop', failedRecallPrompt, { fullyIdle: true, terminationReason: 'NO_TOOL_CALL' });
+    assert.equal(codexRequests().at(-1).body.snapshot_id, undefined);
+    assert.equal(codexRequests().at(-1).status, 200);
+
+    const breezellCheckPrompt = '运行构建检查';
+    await handlers.send({ conversationId: 'fixture-breezell', text: breezellCheckPrompt });
+    await start('breezell-verify', breezellRequests.at(-1), breezellCheckPrompt);
+    const terminal = '---\npid: 99\ncommand: "npm run build"\nrunning_for_ms: 5\n---\nprivate output\n---\nexit_code: 1\nelapsed_ms: 5\n---\n';
+    messages.push({ kind: 'tool', name: 'run_terminal_cmd', result: terminal, resultLength: terminal.length, status: 'done' });
+    messages.push({ kind: 'assistant', text: 'Build failed.' });
+    await handlers.finish({ turnId: 'breezell-verify', outcome: 'completed' });
+    assert.equal(breezellRequests.at(-1).body.verification, 'failure');
+    assert.deepEqual(breezellRequests.at(-1).body.checks, ['npm build · exit 1']);
+    console.log('PASS shared recall, file hints, delegated context, explicit saves after recall failures, cancellation and tools');
 }
 
 if (require.main === module) main().catch((error) => { console.error(error); process.exitCode = 1; });

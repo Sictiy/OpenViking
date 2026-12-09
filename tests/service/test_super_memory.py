@@ -7,6 +7,7 @@ import json
 import sqlite3
 import struct
 import sys
+from datetime import datetime, timezone
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -19,7 +20,8 @@ from openviking.server.auth import get_request_context
 from openviking.server.config import ServerConfig
 from openviking.server.identity import RequestContext, Role
 from openviking.server.routers import super_memory as routes
-from openviking.service import super_memory_embedder
+from openviking.service import codex_history, super_memory_embedder
+from openviking.service.codex_history import _project_key
 from openviking.service.super_memory import DAY, SuperMemory, owner_key
 from openviking.service.super_memory_embedder import VocabularyBinTokenizer, load_local_embedder
 from openviking_cli.session.user_id import UserIdentifier
@@ -48,7 +50,7 @@ def api(tmp_path, monkeypatch):
     app.dependency_overrides[get_request_context] = lambda: caller[0]
     service = SimpleNamespace(privacy_sanitizer=None, vlm_resolver=None, embedding_provider=None)
     monkeypatch.setattr(routes, "get_service", lambda: service)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 42000)) as client:
         yield client, now, caller, app, path, service
 
 
@@ -56,6 +58,141 @@ def post(client, operation, body):
     response = client.post(f"{API}/{operation}", json=body)
     assert response.status_code == 200, response.text
     return response.json()["result"]
+
+
+def test_scan_local_codex_preview_and_import(api, tmp_path, monkeypatch):
+    client, now, caller, app, _, _ = api
+    now[0] = datetime.now(timezone.utc).timestamp()
+    app.state.config.auth_mode = "dev"
+    app.state.config.super_memory_model_extraction = False
+    app.state.codex_history_origin = "http://127.0.0.1:19433"
+    app.state.codex_history_home = tmp_path / "codex"
+    monkeypatch.setattr(codex_history, "MAX_RECORD_BYTES", 512)
+    caller[0] = RequestContext(UserIdentifier.the_default_user(), Role.ROOT)
+    project_root = tmp_path / "project"
+    (project_root / ".git").mkdir(parents=True)
+    cwd = project_root / "src"
+    cwd.mkdir()
+    project = _project_key(str(cwd))
+
+    def write_rollout(relative, session, age):
+        path = app.state.codex_history_home / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        date = datetime.fromtimestamp(now[0] - age * DAY, timezone.utc).isoformat()
+
+        def row(kind, **payload):
+            return {"timestamp": date, "type": kind, "payload": payload}
+
+        records = [
+            row("session_meta", id=session, cwd=str(cwd)),
+            row("event_msg", type="task_started", turn_id="fixture-turn"),
+            row("response_item", type="function_call_output", output="x" * 2048),
+            row("response_item", type="message", role="user", content=[{
+                "type": "input_text", "text": f"Remember: The {session} fixture uses checked.toml."
+            }]),
+            row("response_item", type="message", role="assistant", phase="final_answer", content=[{
+                "type": "output_text", "text": "Use checked.toml for every fixture preview."
+            }]),
+            row("event_msg", type="task_complete", turn_id="fixture-turn"),
+        ]
+        path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+
+    write_rollout("sessions/2026/12/01/rollout-recent.jsonl", "recent", 2)
+    write_rollout("archived_sessions/rollout-old.jsonl", "old", 31)
+    write_rollout("archived_sessions/rollout-archive.jsonl", "archived", 3)
+    write_rollout("archived_sessions/ignored.jsonl", "unrelated", 1)
+    write_rollout("outside/rollout-outside.jsonl", "outside", 1)
+    headers = {"host": "127.0.0.1:19433", "origin": app.state.codex_history_origin}
+
+    def scan(body):
+        response = client.post(f"{API}/imports/codex", headers=headers, json=body)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "private, no-store"
+        assert "checked.toml" not in response.text and str(cwd) not in response.text
+        return response.json()["result"]
+
+    assert client.post(f"{API}/imports/codex", json={}).status_code == 403
+    assert client.post(f"{API}/imports/codex", headers={**headers, "origin": "https://example.test"}, json={}).status_code == 403
+    assert client.post(f"{API}/imports/codex", headers=headers, json={"path": str(tmp_path)}).status_code == 422
+    preview = scan({})
+    assert (preview["files"], preview["eligible"], preview["projects"], preview["groups"]) == (3, 2, 1, [])
+    assert scan({"project": "other"})["eligible"] == 0
+    assert post(client, "memories/recall", {"project": project, "query": "checked.toml"})["total"] == 0
+    imported = scan({"submit": True})
+    assert [(group["target"], len(group["accepted"])) for group in imported["groups"]] == [(project, 2)]
+    assert post(client, "memories/recall", {"project": project, "query": "checked.toml"})["total"] == 2
+    assert scan({"submit": True})["eligible"] == 0
+    caller[0] = RequestContext(UserIdentifier("default", "other"), Role.ROOT)
+    assert client.post(f"{API}/imports/codex", headers=headers, json={}).status_code == 403
+
+
+def test_history_import_uses_original_time_and_filters_expired_candidates(api, monkeypatch):
+    client, now, caller, app, _, _ = api
+    now[0] = 2_000_000_000.0
+    app.state.config.super_memory_model_extraction = True
+    temporary = {**CANDIDATE, "l0": "Temporary fixture", "durability": "temporary"}
+    model = AsyncMock(return_value=json.dumps({"candidates": [CANDIDATE, temporary]}))
+    monkeypatch.setattr(routes, "_memory_vlm", AsyncMock(return_value=SimpleNamespace(get_completion_async=model)))
+    body = {
+        "project": "repo", "source": "codex", "session_id": "fixture", "turn_id": "historical",
+        "occurred_at": now[0] - 7 * DAY,
+        "messages": [
+            {"role": "user", "content": "How should we synchronize the repository's fixture index?"},
+            {"role": "assistant", "content": "Preserve the local index version during synchronization."},
+        ],
+    }
+
+    async def drain():
+        await asyncio.gather(*app.state.super_memory_extractions.values())
+
+    assert post(client, "imports/turns/complete", body)["status"] == "queued"
+    client.portal.call(drain)
+    result = post(client, "imports/turns/complete", body)
+    (memory_id,) = result["ids"]
+    assert result == {"status": "completed", "ids": [memory_id], "expired": 1, "expired_turn": False}
+    assert model.await_count == 1
+    card = client.get(f"{API}/memories", params={"project": "repo", "state": "active"}).json()["result"]["items"]
+    assert [(item["id"], item["expires_at"], item["updated_at"]) for item in card] == [
+        (memory_id, body["occurred_at"] + 30 * DAY, body["occurred_at"])
+    ]
+    history = client.get(f"{API}/memories/{memory_id}/history", params={"project": "repo"}).json()["result"]
+    (turn,) = history["turns"]
+    assert turn["thread"] == "import:codex:fixture"
+    assert turn["evidence"]["occurred_at"] == body["occurred_at"]
+    assert turn["evidence"]["source"] == "codex"
+
+    past = {**body, "turn_id": "old", "occurred_at": now[0] - 30 * DAY}
+    old_result = {"status": "completed", "ids": [], "expired": 0, "expired_turn": True}
+    assert post(client, "imports/turns/complete", past) == old_result
+    assert model.await_count == 1
+    refs = {"project": "repo", "turns": [
+        {"source": "codex", "session_id": "fixture", "turn_id": turn_id}
+        for turn_id in ("historical", "old")
+    ]}
+    assert post(client, "imports/status", refs) == [result, old_result]
+    assert client.post(f"{API}/imports/turns/complete", json={**body, "occurred_at": now[0] + 1}).status_code == 422
+    assert client.post(f"{API}/imports/turns/complete", json={**body, "candidates": []}).status_code == 422
+    caller[0] = RequestContext(UserIdentifier("tenant", "bob"), Role.USER)
+    assert post(client, "imports/status", refs) == [{"status": "missing", "ids": []}] * 2
+
+
+def test_history_import_keeps_newer_existing_memory(api):
+    client, now, _, _, _, _ = api
+    original = post(client, "turns/complete", {**TURN, "candidates": [{
+        **CANDIDATE, "l0": "Fixture retention setting", "l1": "Current setting", "l2": "Current setting",
+    }]})
+    imported = post(client, "imports/turns/complete", {
+        "project": "repo", "source": "generic", "session_id": "fixture", "turn_id": "older",
+        "occurred_at": now[0] - DAY,
+        "messages": [
+            {"role": "user", "content": "Remember: Fixture retention setting\nOld setting"},
+            {"role": "assistant", "content": "Understood."},
+        ],
+    })
+    assert imported["ids"] == []
+    page = post(client, "memories/recall", {"project": "repo", "ids": original["ids"], "level": "l2"})
+    assert page["items"][0]["l2"] == "Current setting"
+    assert page["items"][0]["expires_at"] == now[0] + 30 * DAY
 
 
 def test_browse_filters_and_paginates_only_the_current_users_memories(api):
@@ -265,6 +402,60 @@ def test_verified_lesson_and_code_edit_lineage(api):
     assert [item["kind"] for item in opened["items"]] == ["experience", "trajectory", "resource"]
     assert opened["items"][1]["lineage"][0]["target"] == opened["items"][0]["id"]
     assert opened["items"][2]["l2"] == "+config = 1"
+
+
+def test_history_review_and_scoped_rollback_preserve_newer_changes(api):
+    client, _, caller, _, _, _ = api
+    lesson = {**CANDIDATE, "kind": "skill", "evidence": "resolved_outcome"}
+    outcome = post(
+        client,
+        "turns/complete",
+        {
+            **TURN,
+            "candidates": [lesson],
+            "trajectory": {**TEXT, "l0": "校验轨迹"},
+            "verification": "recovered",
+            "checks": ["pytest · exit 0 (passed on retry)"],
+        },
+    )
+    experience, trajectory = outcome["ids"]
+    query = {"project": TURN["project"]}
+    unrelated = post(client, "memories", {**TEXT, **query})["id"]
+    root = f"{API}/memories/{experience}"
+    history = client.get(f"{root}/history", params=query)
+    assert history.headers["Cache-Control"] == "private, no-store"
+    data = history.json()["result"]
+    assert data["turns"][0]["can_reverse"]
+    assert data["turns"][0]["evidence"]["verification"] == "recovered"
+    assert data["links"][0]["id"] == trajectory
+    assert client.post(f"{API}/memories/{unrelated}/reverse", json=TURN).status_code == 404
+
+    helpful = {**query, "kind": "helpful"}
+    assert client.post(f"{root}/feedback", json=helpful).status_code == 200
+    assert client.post(f"{root}/feedback", json=helpful).status_code == 200
+    events = client.get(f"{root}/history", params=query).json()["result"]["events"]
+    assert sum(event["kind"] == "user_confirmed" for event in events) == 1
+    assert (
+        client.post(f"{root}/feedback", json={**query, "kind": "outdated"}).json()["result"][
+            "state"
+        ]
+        == "stale"
+    )
+
+    original = caller[0]
+    caller[0] = RequestContext(UserIdentifier("tenant", "bob"), Role.USER)
+    assert client.get(f"{root}/history", params=query).status_code == 404
+    assert client.post(f"{root}/feedback", json=helpful).status_code == 404
+    assert client.post(f"{root}/reverse", json=TURN).status_code == 404
+    caller[0] = original
+
+    # The user's newer pin survives even when another entry reverts the entire turn.
+    assert client.put(f"{root}/resident", json={**query, "pinned": True}).status_code == 200
+    assert client.post(f"{root}/reverse", json=TURN).status_code == 409
+    reverse = client.post(f"{API}/memories/{trajectory}/reverse", json=TURN)
+    assert reverse.json()["result"] == {"reversed": True, "preserved": [experience]}
+    assert client.get(f"{API}/memories/{trajectory}/history", params=query).status_code == 404
+    assert client.get(f"{API}/memories/{unrelated}/history", params=query).status_code == 200
 
 
 def test_shared_recall_is_opt_in_and_same_owner(api):
